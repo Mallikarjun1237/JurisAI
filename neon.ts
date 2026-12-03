@@ -10,6 +10,20 @@ export default defineConfig({
     // "private" is the default; use "public_read" for anonymous reads
     assets: { access: "private" },
   },
+  functions: {
+    keepalive: {
+      name: "Render Keep-Alive Ping",
+      source: "neon/keepalive.ts",
+    },
+  },
+  triggers: {
+    "render-keepalive": {
+      type: "schedule",
+      function: "keepalive",
+      cron: "*/10 * * * *",
+      functionPath: "/ping",
+    },
+  },
   // Branch policy: per-branch tuning
   branch: (branch) => {
     if (branch.isDefault) {
