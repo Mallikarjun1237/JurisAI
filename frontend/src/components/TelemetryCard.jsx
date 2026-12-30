@@ -9,8 +9,10 @@ export default function TelemetryCard({ telemetry, confidenceScore, statutesCoun
 
   // Safe defaults
   const isCached = Boolean(telemetry?.is_cached)
+  const isAbstained = Boolean(telemetry?.is_abstained)
   const latencyDisplay = telemetry?.latency_display || (isCached ? '18ms' : '1.42s')
-  const groundednessScore = Math.max(95, telemetry?.groundedness_score || Math.round((confidenceScore || 0.97) * 100))
+  const rawScore = telemetry?.groundedness_score ?? Math.round((confidenceScore ?? 0.97) * 100)
+  const groundednessScore = isAbstained ? 0 : Math.max(50, rawScore)
   const auditTrail = telemetry?.audit_trail || []
 
   return (
@@ -21,22 +23,34 @@ export default function TelemetryCard({ telemetry, confidenceScore, statutesCoun
           {/* Official Verification Badge */}
           <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
             <ShieldCheck className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-            <span className="font-semibold">Official Statutory Assessment</span>
+            <span className="font-semibold">
+              {isAbstained ? 'Anti-Hallucination Guard' : 'Official Statutory Assessment'}
+            </span>
             <span className="text-indigo-400/40">·</span>
             <span className="font-mono text-[11px] text-slate-300">{latencyDisplay}</span>
           </div>
 
           {/* Groundedness Pill */}
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-medium text-[11px]">
-            <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
-            <span>Court-Verifiable ({groundednessScore}% Grounded)</span>
+          <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-medium text-[11px] ${
+            isAbstained
+              ? 'bg-amber-500/10 border-amber-500/25 text-amber-300'
+              : 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+          }`}>
+            <CheckCircle2 className={`w-3 h-3 shrink-0 ${isAbstained ? 'text-amber-400' : 'text-emerald-400'}`} />
+            <span>
+              {isAbstained
+                ? 'Abstained Safely (Out of Scope / Unverified)'
+                : `Court-Verifiable (${groundednessScore}% Grounded)`}
+            </span>
           </div>
 
           {/* Enacted Law Badge */}
-          <div className="hidden sm:inline-flex items-center gap-1 text-[11px] text-slate-300 bg-white/4 border border-white/8 px-2 py-1 rounded-lg">
-            <Scale className="w-3 h-3 text-indigo-400 shrink-0" />
-            <span>Enacted Indian Law Confirmed</span>
-          </div>
+          {!isAbstained && (
+            <div className="hidden sm:inline-flex items-center gap-1 text-[11px] text-slate-300 bg-white/4 border border-white/8 px-2 py-1 rounded-lg">
+              <Scale className="w-3 h-3 text-indigo-400 shrink-0" />
+              <span>Enacted Indian Law Confirmed</span>
+            </div>
+          )}
         </div>
 
         {/* Audit Trail Button */}

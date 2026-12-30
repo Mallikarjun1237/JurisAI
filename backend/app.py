@@ -547,7 +547,7 @@ def run_query(
         applicable_statutes=cleaned_statutes,
         relevant_precedents=cleaned_precedents,
         suggested_next_steps=[str(step) for step in result.get("suggested_next_steps", []) if step],
-        confidence_score=float(result.get("confidence_score") or 0.95),
+        confidence_score=float(result["confidence_score"] if result.get("confidence_score") is not None else 0.95),
         query_id=log.id,
         case_id=case.id,
         telemetry=result.get("telemetry"),
@@ -1724,3 +1724,28 @@ def get_bare_act_detail(act_id: str):
         key_applications=kb["key_applications"],
         provisions=[schemas.BareActProvisionDetail(**p) for p in provisions],
     )
+
+
+# ─── SYSTEM SELF-TEST & ANTI-HALLUCINATION DIAGNOSTICS ───────────────────────
+
+@app.post("/api/system/self-test", tags=["System"])
+def run_system_self_test(
+    mode: str = "deterministic",
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    """
+    Runs JurisAI's automated self-testing and anti-hallucination suite.
+    - mode='deterministic': Sub-second offline verification of guards & fallbacks.
+    - mode='live': Full end-to-end adversarial & known-data evaluation against LLM.
+    """
+    from scripts.self_test_rag import run_deterministic_self_tests, run_live_self_tests
+
+    clean_mode = (mode or "deterministic").strip().lower()
+    if clean_mode == "live":
+        return run_live_self_tests()
+    if clean_mode == "all":
+        return {
+            "deterministic": run_deterministic_self_tests(),
+            "live": run_live_self_tests(),
+        }
+    return run_deterministic_self_tests()

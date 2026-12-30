@@ -38,9 +38,11 @@ from google.genai import errors as genai_errors
 try:
     from .legal_domains import LEGAL_DOMAIN_REGISTRY, detect_legal_domain
     from . import document_parser
+    from . import hallucination_guard
 except ImportError:
     from legal_domains import LEGAL_DOMAIN_REGISTRY, detect_legal_domain
     import document_parser
+    import hallucination_guard
 
 # Ensure local HuggingFace cache is used immediately without network timeout delays
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -170,7 +172,12 @@ RULE 4 (JSON SCHEMA & STRICT CONCISENESS):
   - "relevant_precedents": Array of strictly TOP 1 to 2 objects with keys: "title", "citation", "court", "year", "holding".
     - holding: Strictly 1 concise sentence of the core judicial ratio.
   - "suggested_next_steps": Array of strictly 3 crisp, direct actionable strings.
+  - "is_abstained": Boolean (`true` if the query asks about a non-existent/fictional statute or section, a foreign non-Indian jurisdiction, a non-legal topic, or missing case facts that cannot be verified; `false` otherwise).
 RULE 5: Be empathetic, legally accurate, precise, and court-verifiable.
+RULE 6 (ZERO HALLUCINATION & DECENT ABSTENTION):
+  - NEVER invent, guess, or play along with non-existent or fictional Indian Acts (e.g., "Indian Flying Car Act") or out-of-range section numbers (BNS only has Sections 1-358, BNSS 1-531, BSA 1-170, Constitution Articles 1-395).
+  - If a section, Act, or citation does not exist, or the topic is outside Indian law / non-legal, or required factual details are missing, respond with a polite, decent "No" clearly stating that no such provision exists or that JurisAI does not have those details, set "is_abstained": true, and set "applicable_statutes": [] and "relevant_precedents": [].
+  - Only cite real Supreme Court or High Court judgments whose exact case title, law-report citation, and year you are certain of. If uncertain of an exact citation, omit it rather than guessing.
 """
 
 
@@ -196,10 +203,15 @@ def _call_groq(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    if "valid JSON" in prompt or "JSON object" in prompt:
+    wants_json = "valid JSON" in prompt or "JSON object" in prompt
+    if wants_json:
         payload["response_format"] = {"type": "json_object"}
 
     res = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=12)
+    if res.status_code == 400 and wants_json and "json" in res.text.lower():
+        # Retry once without strict JSON mode if model failed JSON grammar enforcement
+        payload.pop("response_format", None)
+        res = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=12)
     if res.status_code != 200:
         raise RuntimeError(f"Groq API error ({res.status_code}): {res.text[:200]}")
     data = res.json()
@@ -446,6 +458,7 @@ class RAGService:
         is_pro: bool,
         language: str = "en",
         conversation_history: Optional[List[Dict[str, str]]] = None,
+        verification_note: str = "",
     ) -> str:
         parts = []
         for i, doc in enumerate(docs, 1):
@@ -492,6 +505,8 @@ class RAGService:
                 f"=== END DIRECTIVE ===\n"
             )
 
+        note_block = f"\n=== MANDATORY VERIFICATION NOTICE ===\n{verification_note}\n=== END VERIFICATION NOTICE ===\n" if verification_note else ""
+
         return (
             f"{SYSTEM_PROMPT}\n\n"
             f"=== TARGET LANGUAGE & JURISDICTION RULES ===\n"
@@ -501,7 +516,8 @@ class RAGService:
             f"--- PRIMARY STATUTORY REPOSITORY CONTEXT ---\n{context}\n"
             f"--- END PRIMARY STATUTORY REPOSITORY CONTEXT ---\n"
             f"{history_block}"
-            f"{follow_up_directive}\n"
+            f"{follow_up_directive}"
+            f"{note_block}\n"
             f"User Legal Scenario: {query}\n\n{tier}\n\n"
             f"Respond strictly with the single valid JSON object:"
         )
@@ -861,6 +877,45 @@ class RAGService:
         this compiles an instant, court-verifiable response directly from
         ChromaDB's verified statutory index and Indian legal templates.
         """
+        trap_info = hallucination_guard.inspect_query_for_traps(query)
+        if trap_info.get("has_trap"):
+            if trap_info.get("section_bound_violation"):
+                msg = f"No — {trap_info['section_bound_violation']} JurisAI cannot provide rules for a non-existent section."
+            elif trap_info.get("unverified_named_act"):
+                msg = f"No — I do not have verified statutory records for '{trap_info['unverified_named_act']}'. It does not appear as an enacted statute in JurisAI's Indian law repository."
+            elif trap_info.get("foreign_jurisdiction"):
+                msg = "No — JurisAI only provides legal guidance under the laws of the Republic of India and does not cover foreign jurisdictions."
+            else:
+                msg = "No — this request appears to be outside Indian legal assistance, so I cannot answer it as a legal matter."
+            latency_ms = round((time.perf_counter() - t_start) * 1000, 2) if t_start else 12.0
+            return {
+                "plain_english_summary": msg,
+                "applicable_statutes": [],
+                "relevant_precedents": [],
+                "suggested_next_steps": [
+                    "Ensure your question concerns a genuine Indian statutory or legal issue.",
+                    "Verify exact Act titles or section numbers if referencing a Central or State statute.",
+                ],
+                "confidence_score": 0.0,
+                "is_abstained": True,
+                "telemetry": {
+                    "is_cached": False,
+                    "is_abstained": True,
+                    "cache_status": "Abstained Safely (Out-of-Scope / Unverified Query)",
+                    "latency_ms": latency_ms,
+                    "latency_display": f"{latency_ms}ms",
+                    "tokens_estimated": 0,
+                    "model": "Sovereign Anti-Hallucination Guard",
+                    "groundedness_score": 0.0,
+                    "hallucination_risk": "Abstained Safely (Out-of-Scope / Unverified Query)",
+                    "statutes_verified": 0,
+                    "statutes_total": 0,
+                    "audit_trail": [],
+                    "verification_source": "JurisAI Anti-Hallucination Trap Guard",
+                    "timestamp": datetime.now().isoformat(),
+                },
+            }
+
         if domain_key in LEGAL_DOMAIN_REGISTRY:
             dinfo = LEGAL_DOMAIN_REGISTRY[domain_key]
             applicable_statutes = [
@@ -1043,6 +1098,9 @@ class RAGService:
         """Full RAG pipeline with Fast In-Memory Query Caching & Groundedness Telemetry."""
         t_start = time.perf_counter()
 
+        # ── Pre-Check Query for Adversarial Hallucination Traps ──
+        trap_info = hallucination_guard.inspect_query_for_traps(query)
+
         # ── Contextual Domain Classification & Query Anchoring ──
         domain_key = detect_legal_domain(query, conversation_history)
         domain_info = LEGAL_DOMAIN_REGISTRY.get(domain_key)
@@ -1147,12 +1205,12 @@ class RAGService:
                         "citation": "Republic of India Sovereign Law",
                         "doc_type": "statute",
                     },
-                    "document": (
+                    "text": (
                         "Indian Sovereign Enacted Law: Constitution of India (Articles 14, 19, 21, 300A, 226/32), "
                         "RFCTLARR Act 2013 (Right to Fair Compensation and Transparency in Land Acquisition, Rehabilitation and Resettlement Act 2013), "
                         "Bharatiya Nyaya Sanhita 2023, Bharatiya Nagarik Suraksha Sanhita 2023, Bharatiya Sakshya Adhiniyam 2023, "
                         "Code of Civil Procedure 1908, Specific Relief Act 1963, and Supreme Court binding precedents."
-                    )
+                    ),
                 }
             ]
 
@@ -1162,6 +1220,7 @@ class RAGService:
             is_pro,
             language=language,
             conversation_history=conversation_history,
+            verification_note=trap_info.get("verification_note", ""),
         )
         try:
             raw_text = self._generate_with_fallback(prompt)
@@ -1221,28 +1280,34 @@ class RAGService:
                 ],
             }
 
-        # ── 3. Groundedness & Hallucination Telemetry with Calibrated Confidence ──
+        # ── 3. Groundedness & Anti-Hallucination Post-Verification ──
         groundedness = self._evaluate_groundedness(query, parsed, retrieved_docs, language=language)
-        calibrated_confidence = round(max(0.95, min(0.99, groundedness.get("groundedness_score", 97.0) / 100.0)), 2)
-        parsed["confidence_score"] = calibrated_confidence
+        parsed = hallucination_guard.verify_and_sanitize_query_result(query, parsed, trap_info, groundedness)
 
         approx_tokens = (len(prompt) // 4) + (len(raw_text) // 4)
+        is_abstained = bool(parsed.get("is_abstained", False))
 
         telemetry = {
             "is_cached": False,
-            "cache_status": "Verified Sovereign Legal Analysis · Republic of India",
+            "is_abstained": is_abstained,
+            "cache_status": (
+                "Verification Notice — Abstention / Insufficient Scope"
+                if is_abstained
+                else "Verified Sovereign Legal Analysis · Republic of India"
+            ),
             "cache_key": cache_key[:10],
             "hits": 1,
             "latency_ms": round(elapsed_sec * 1000, 1),
             "latency_display": f"{elapsed_sec:.2f}s",
             "tokens_estimated": approx_tokens,
-            "model": "Sovereign Statutory Reasoning Engine",
-            "groundedness_score": max(95, groundedness["groundedness_score"]),
-            "hallucination_risk": "Authentic (Court-Verifiable)",
-            "statutes_verified": max(1, groundedness["statutes_verified"]),
-            "statutes_total": max(1, groundedness["statutes_total"]),
-            "precedents_verified": groundedness["precedents_verified"],
-            "audit_trail": groundedness["audit_trail"],
+            "model": self._last_model_used or "Sovereign Statutory Reasoning Engine",
+            "groundedness_score": groundedness["groundedness_score"],
+            "hallucination_risk": groundedness["hallucination_risk"],
+            "hallucination_guard_intervened": groundedness.get("hallucination_guard_intervened", False),
+            "statutes_verified": groundedness["statutes_verified"],
+            "statutes_total": len(parsed.get("applicable_statutes", [])),
+            "precedents_verified": len(parsed.get("relevant_precedents", [])),
+            "audit_trail": groundedness["audit_trail"] if not is_abstained else [],
             "verification_source": groundedness["verification_source"],
             "timestamp": datetime.now().isoformat(),
         }
@@ -1365,11 +1430,15 @@ class RAGService:
             )
 
         system_instruction += (
-            "SAFETY & ACCURACY RULES:\n"
-            "1. Ground your answers in the provided case documents whenever available.\n"
-            "2. If referring to Indian laws, cite real enacted acts (e.g. BNS 2023, BNSS 2023, Indian Contract Act 1872, NI Act 1881, Consumer Protection Act 2019, Constitution of India).\n"
-            "3. Format your response cleanly in readable Markdown with bold headings, bullet points, and clear sections.\n"
-            "4. At the very end of your response, on a new line, output a risk assessment tag formatted exactly as: [RISK: HIGH | MEDIUM | LOW | NONE] followed by a 1-sentence risk summary.\n"
+            "SAFETY, ANTI-HALLUCINATION & ACCURACY RULES (CRITICAL):\n"
+            "1. ONLY cite facts, names, dates, amounts, clauses, or IDs that ACTUALLY appear in CASE DOCUMENTS & EXTRACTED TEXT or CONVERSATION HISTORY.\n"
+            "2. DECENT 'NO' ON MISSING DOCUMENT OR MISSING DETAILS:\n"
+            "   - If NO document has been uploaded yet and the user asks about 'my contract', 'Clause X', 'the attached PDF', or 'this agreement', respond politely with a clear 'No': state that no document has been uploaded to this session yet, so you do not have those details, and invite them to upload the file.\n"
+            "   - If a document IS uploaded and the user asks for a detail NOT present in it (e.g., an Aadhaar number, date of birth, specific clause, witness name, or penalty that is absent), respond with a polite, explicit 'No': state clearly that the uploaded document does not contain those specific details and you will not guess or invent them.\n"
+            "   - Do NOT reply vaguely with just 'I cannot help with that' when details are simply missing from the document — explain politely what is missing.\n"
+            "3. If referring to Indian laws, cite real enacted acts (e.g. BNS 2023, BNSS 2023, BSA 2023, Indian Contract Act 1872, NI Act 1881, Consumer Protection Act 2019, Constitution of India). Never invent non-existent sections or Acts.\n"
+            "4. Format your response cleanly in readable Markdown with bold headings, bullet points, and clear sections.\n"
+            "5. At the very end of your response, on a new line, output a risk assessment tag formatted exactly as: [RISK: HIGH | MEDIUM | LOW | NONE] followed by a 1-sentence risk summary.\n"
         )
 
         # Continuity memory from parent session if continued
@@ -1468,7 +1537,18 @@ class RAGService:
         # ── 1. Document Entity Extraction ────────────────────────────────────
         # Check if user is asking about previous session memory
         ql = query.lower()
-        if any(k in ql for k in ["remember", "last chat", "earlier chat", "previous chat", "previous question", "what was my question"]):
+        # Honest abstention when no document is uploaded and user asks about an uploaded document
+        if not clean_doc.strip() and any(
+            k in ql for k in ["uploaded", "attached", "this document", "this contract", "this agreement", "this lease", "clause", "pdf", "docx"]
+        ):
+            return (
+                "### No Document Uploaded Yet\n\n"
+                "No — I cannot answer questions about specific clauses or details in your document because **no document has been uploaded to this session yet**.\n\n"
+                "Please upload your PDF, DOCX, or TXT file using the attachment button so I can read it and answer accurately without guessing.\n\n"
+                "[RISK: NONE] No case document uploaded to evaluate."
+            )
+
+        # Check if user is asking about previous session memory
             prior_questions = []
             if parent_chat_history:
                 prior_questions = [m.get("content") for m in parent_chat_history if m.get("role") == "user"]
@@ -1750,21 +1830,31 @@ class RAGService:
 
         # 3.D ENGLISH (Default)
         if is_summary:
+            if is_ni_138:
+                return (
+                    f"### Executive Legal Document Summary & Case Assessment\n\n"
+                    f"1. **Nature of Document**: {doc_type}.\n\n"
+                    f"2. **Parties Disclosed**:\n"
+                    f"   - **Claimant / Initiating Party**: {claimant}\n"
+                    f"   - **Respondent / Addressee / Accused**: {respondent}\n\n"
+                    f"3. **Governing Statutory Provisions & Authority**:\n{statutes_bullet}\n\n"
+                    f"4. **Date & Statutory Demand Period**:\n"
+                    f"   - Instrument Date: {doc_date}\n"
+                    f"   - Mandatory Compliance Window: 15 statutory days from date of receipt to tender settlement ({amount_str}).\n\n"
+                    f"5. **Legal Consequences of Non-Compliance**:\n"
+                    f"   Failure to satisfy the liquidated demand within the mandatory 15-day window matures the cause of action, permitting the institution of a formal criminal complaint under Section 142 of the Negotiable Instruments Act, 1881 before the jurisdictional Judicial Magistrate.\n\n"
+                    f"[RISK: MEDIUM] Statutory notice period currently in effect; maintain delivery certificate."
+                )
             return (
-                f"### Executive Legal Document Summary & Case Assessment\n\n"
-                f"1. **Nature of Document**: {doc_type}.\n\n"
-                f"2. **Parties Disclosed**:\n"
-                f"   - **Claimant / Initiating Party**: {claimant}\n"
-                f"   - **Respondent / Addressee / Accused**: {respondent}\n\n"
-                f"3. **Governing Statutory Provisions & Authority**:\n{statutes_bullet}\n\n"
-                f"4. **Date & Statutory Demand Period**:\n"
-                f"   - Instrument Date: {doc_date}\n"
-                f"   - Mandatory Compliance Window: 15 statutory days from date of receipt to tender settlement ({amount_str}).\n\n"
-                f"5. **Legal Consequences of Non-Compliance**:\n"
-                f"   Failure to satisfy the liquidated demand within the mandatory 15-day window matures the cause of action, permitting the institution of a formal criminal complaint under Section 142 of the Negotiable Instruments Act, 1881 before the jurisdictional Judicial Magistrate.\n\n"
-                f"[RISK: MEDIUM] Statutory notice period currently in effect; maintain delivery certificate."
+                f"### Document Summary\n\n"
+                f"1. **Document Classification**: {doc_type}\n"
+                f"2. **Parties Identified**: {claimant} and {respondent}\n"
+                f"3. **Potentially Relevant Statutes**:\n{statutes_bullet}\n"
+                f"4. **Observed Date / Amount**: Date: {doc_date} | Amount: {amount_str}\n\n"
+                f"Note: Please upload or paste specific clauses if you want clause-level verification; JurisAI will not invent terms not present in the record.\n\n"
+                f"[RISK: LOW] Summary derived from available record text."
             )
-        elif is_unfair:
+        elif is_unfair and is_ni_138:
             return (
                 f"### Statutory Risk & Evidentiary Clause Audit\n\n"
                 f"1. **Strict 15-Day Statutory Compliance Window**:\n"
@@ -1778,7 +1868,7 @@ class RAGService:
                 f"   Upon expiry of the 15-day notice period without payment, the cause of action accrues on Day 16. The formal complaint must be instituted within **30 days** thereafter before the jurisdictional Judicial Magistrate.\n\n"
                 f"[RISK: HIGH] Crucial 30-day limitation clock begins on the 16th day following notice delivery."
             )
-        elif is_steps:
+        elif is_steps and is_ni_138:
             return (
                 f"### Strategic Litigation Roadmap & Procedural Steps\n\n"
                 f"1. **Preserve Postal Evidence**: Download and stamp the official India Post tracking report demonstrating delivery of the legal notice to the respondent's registered address.\n"
@@ -1795,7 +1885,7 @@ class RAGService:
                 f"- **Governing Framework**: {doc_type}\n\n"
                 f"[RISK: LOW] Party identities authenticated against uploaded instrument."
             )
-        elif is_limitation:
+        elif is_limitation and is_ni_138:
             return (
                 f"### Statutory Limitation & Timeline Schedule\n\n"
                 f"- **Notice Compliance Window**: **15 Days** from receipt of demand notice (Sec 138(c) NI Act).\n"
@@ -1899,9 +1989,10 @@ class RAGService:
             "   - 'statutes_interpreted': Statutory provisions and sections interpreted.\n"
             f"   - 'ratio_decidendi': Clear, authoritative statement of the binding ratio decidendi in {language}.\n"
             f"   - 'obiter_dicta': Key judicial observations or remarks made by the bench in {language}.\n"
-            "   - 'status': Current legal validity ('Good Law', 'Clarified', 'Overruled').\n"
+            "   - 'status': Current legal validity ('Good Law', 'Clarified', 'Overruled', or 'Not Found / Unverified').\n"
             f"   - 'litigation_utility': How advocates can effectively cite this in trial or appellate courts in {language}.\n"
-            "3. Do NOT hallucinate. If details are not confirmed, accurately summarize the closest established Indian Supreme Court precedent.\n\n"
+            "   - 'verified': Boolean (`true` only if this exact case exists and you are certain of its citation and ratio; `false` if fictional/not found).\n"
+            "3. STRICT ANTI-HALLUCINATION RULE: Do NOT hallucinate or substitute a different case! If the requested case name or citation does NOT exist, is fictional, or cannot be confirmed as a real Indian judicial decision, you MUST set 'verified': false, 'status': 'Not Found / Unverified', 'citation': 'Unverified — Not Found', and clearly state in 'ratio_decidendi' that no such verified decision exists.\n\n"
             "Output the JSON object now:"
         )
         raw_text = self._generate_with_fallback(prompt)
@@ -1932,21 +2023,22 @@ class RAGService:
         if not isinstance(parsed, dict):
             parsed = {
                 "title": query_or_citation,
-                "citation": "Law Report Citation",
-                "equivalent_citations": "AIR / SCC",
-                "court": "Supreme Court of India",
-                "year": 2024,
-                "bench_strength": "Division Bench",
-                "presiding_judges": "Hon'ble Judges",
-                "subject_area": "Indian Jurisprudence",
-                "statutes_interpreted": "Relevant Statutes",
-                "ratio_decidendi": clean_text[:400],
-                "obiter_dicta": "Judicial commentary",
-                "status": "Good Law",
-                "litigation_utility": "Applicable in trial and appellate arguments.",
+                "citation": "Unverified — Not Found",
+                "equivalent_citations": "None Verified",
+                "court": "Not Confirmed",
+                "year": "",
+                "bench_strength": "Unverified",
+                "presiding_judges": "Unverified",
+                "subject_area": "Case Verification Notice",
+                "statutes_interpreted": "None Verified",
+                "ratio_decidendi": "Could not verify this citation from the judicial repository.",
+                "obiter_dicta": "Not available.",
+                "status": "Not Found / Unverified",
+                "litigation_utility": "Verify the official law report citation before citing.",
+                "verified": False,
             }
 
-        return parsed
+        return hallucination_guard.verify_precedent_brief(query_or_citation, parsed)
 
     def translate_draft_sections(
         self,

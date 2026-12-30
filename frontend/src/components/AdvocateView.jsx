@@ -6,10 +6,12 @@ import CitationCard from './CitationCard'
 export default function AdvocateView({ data, isPro }) {
   if (!data) return null
 
-  const confidencePct = Math.max(95, Math.round((data.confidence_score || 0.97) * 100))
-  const confidenceColor = 'text-emerald-400'
-  const barColor = 'bg-emerald-500'
-  const confidenceLabel = 'Court-Verifiable Authority'
+  const isAbstained = Boolean(data.telemetry?.is_abstained)
+  const rawPct = Math.round((data.confidence_score ?? 0.97) * 100)
+  const confidencePct = isAbstained ? 0 : Math.max(50, rawPct)
+  const confidenceColor = isAbstained ? 'text-amber-400' : 'text-emerald-400'
+  const barColor = isAbstained ? 'bg-amber-500' : 'bg-emerald-500'
+  const confidenceLabel = isAbstained ? 'Abstained / Unverified Scope' : 'Court-Verifiable Authority'
 
   return (
     <motion.div
